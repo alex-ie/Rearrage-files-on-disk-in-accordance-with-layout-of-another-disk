@@ -981,9 +981,9 @@ def parse_args(argv):
                    help='print all actions and the summary without touching disk')
     p.add_argument('--match-mode', choices=('fast', 'full', 'slow'), default='full',
                    help='fast = name+size only; full/slow = name+size first, then '
-                        'size+content-hash fallback (default: full)')
+                        'size+content-hash fallback (default: %(default)s))')
     p.add_argument('--hash-alg', choices=('sha256', 'blake2b', 'sha1', 'md5'),
-                   default='sha256', help='hash algorithm for duplicate/hash matching')
+                   default='sha256', help='hash algorithm for duplicate/hash matching (default: %(default)s))')
     p.add_argument('--threads', type=int, default=min(8, os.cpu_count() or 1),
                    help='parallel hashing threads (default: min(8, cpus))')
     p.add_argument('-y', '--yes', action='store_true',
