@@ -17,7 +17,7 @@ from pathlib import Path
 from setup_test_tree import build_fixtures
 
 
-def run_rearrange(script: Path, base: Path, simulate: bool = False) -> dict:
+def run_rearrange(script: Path, base: Path, simulate: bool = False, strict_hash: bool = False) -> dict:
     cmd = [
         sys.executable,
         str(script),
@@ -28,6 +28,8 @@ def run_rearrange(script: Path, base: Path, simulate: bool = False) -> dict:
     ]
     if simulate:
         cmd.append("--simulate")
+    if strict_hash:
+        cmd.append("--strict-hash")
 
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return json.loads(res.stdout)
@@ -47,7 +49,7 @@ def assert_rel_symlink(path: Path, expected_target: str) -> None:
     )
 
 
-def verify_all(script: Path, base: Path) -> None:
+def verify_all(script: Path, base: Path, strict_hash: bool = False) -> None:
     p1 = base / "path1"
     p2 = base / "path2"
     p3 = base / "path3"
@@ -56,13 +58,13 @@ def verify_all(script: Path, base: Path) -> None:
     build_fixtures(base, force=True)
 
     # Step 2: Run --simulate and confirm path2 & path3 were NOT modified
-    sim_report = run_rearrange(script, base, simulate=True)
+    sim_report = run_rearrange(script, base, simulate=True, strict_hash=strict_hash)
     assert sim_report["simulate"] is True
     assert (p2 / "unsorted/notes.txt").exists(), "--simulate modified disk!"
     assert not (p3 / "extra/stray_file.txt").exists(), "--simulate moved file to path3!"
 
     # Step 3: Run actual execution
-    exec_report = run_rearrange(script, base, simulate=False)
+    exec_report = run_rearrange(script, base, simulate=False, strict_hash=strict_hash)
     assert exec_report["simulate"] is False
 
     # Verify summary counts
@@ -130,7 +132,7 @@ def verify_all(script: Path, base: Path) -> None:
     assert w["absolute_symlinks_path2"] == [{"rel_path": "abs_link_p2", "target": "/etc/hosts"}]
 
     # Step 4: Idempotency check (second run must perform 0 actions)
-    rerun_report = run_rearrange(script, base, simulate=False)
+    rerun_report = run_rearrange(script, base, simulate=False, strict_hash=strict_hash)
     assert rerun_report["actions"] == [], f"Expected 0 actions on rerun, got: {rerun_report['actions']}"
     assert rerun_report["summary"]["unchanged"] == 10
     assert rerun_report["summary"]["symlinks_unchanged"] == 3
@@ -142,12 +144,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Verify rearrange_tree.py against generated test fixtures.")
     parser.add_argument("--script", required=True, type=Path, help="Path to rearrange_tree.py (e.g. ./rearrange_tree_v03.py)")
     parser.add_argument("--base-dir", required=True, type=Path, help="Directory where test fixtures will be created")
+    parser.add_argument("--strict-hash", action="store_true", help="Pass --strict-hash flag to the target script")
     args = parser.parse_args()
 
     if not args.script.is_file():
         sys.exit(f"Error: Script not found: {args.script}")
 
-    verify_all(args.script.resolve(), args.base_dir.resolve())
+    verify_all(args.script.resolve(), args.base_dir.resolve(), strict_hash=args.strict_hash)
 
 
 if __name__ == "__main__":
