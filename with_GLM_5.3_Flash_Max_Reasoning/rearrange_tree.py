@@ -161,7 +161,7 @@ def scan_tree(root, rep):
         try:
             entries = list(os.scandir(ap))
         except OSError as e:
-            rep.warn('scan-error', '%s/: %s' % (fmt_rel(d), e))
+            rep.warn('scan-error', '%s %s/: %s' % (tag, fmt_rel(d), e))
             continue
         for e in entries:
             r = join_rel(d, e.name)
@@ -170,7 +170,7 @@ def scan_tree(root, rep):
                     try:
                         t = os.readlink(e.path)
                     except OSError as err:
-                        rep.warn('scan-error', '%s: cannot read link target: %s' % (r, err))
+                        rep.warn('scan-error', '%s %s: cannot read link target: %s' % (tag, r, err))
                         continue
                     links.append(LinkRec(r, t))
                     continue
@@ -181,9 +181,9 @@ def scan_tree(root, rep):
                 elif stat.S_ISREG(st.st_mode):
                     files.append(FileRec(r, st.st_size, st.st_dev, st.st_ino))
                 else:
-                    rep.warn('special-file', '%s: not a regular file/directory, left untouched' % r)
+                    rep.warn('special-file', '%s %s: not a regular file/directory, left untouched' % (tag, r))
             except OSError as err:
-                rep.warn('scan-error', '%s: %s' % (r, err))
+                rep.warn('scan-error', '%s %s: %s' % (tag, r, err))
     files.sort(key=lambda f: f.rel)
     links.sort(key=lambda L: L.rel)
     return files, links, dirs
@@ -234,7 +234,7 @@ class Hasher:
         for (k, rec, _), h in zip(jobs, results):
             self.cache[k] = h
             if h is None:
-                self.rep.warn('scan-error', '%s: file unreadable, hash skipped' % rec.rel)
+                self.rep.warn('scan-error', '%s %s: file unreadable, hash skipped' % (tree, rec.rel))
 
     def get(self, tree, rec):
         k = (tree, rec.dev, rec.ino)
@@ -461,54 +461,6 @@ def quarantine_dst(p3root, f, hasher, rep):
             n += 1
 
 
-def build_plan(args, p2files, p2links, p2dirs, p1links, matches, deleted,
-               hasher, rep):
-    plan = Plan()
-    p1links_by_rel = {L.rel: L for L in p1links}
-    p2links_by_rel = {L.rel: L for L in p2links}
-    matched_targets = set(matches.values())
-
-    # --- moves of matched files (requirement 9) and their labels (req 10)
-    for fr in sorted(matches):
-        t = matches[fr]
-        if fr == t:
-            plan.in_place.append((fr, t))
-            continue
-        if parent_of(fr) == parent_of(t):
-            label = 'renamed only'
-        elif name_of(fr) == name_of(t):
-            label = 'moved only'
-        else:
-            label = 'moved and renamed'
-        plan.moves.append(MoveOp(fr, t, label))
-        ensure_ancestors(t, p2dirs, plan.mkdirs2)
-
-    # --- quarantine unmatched files to path3 at same relative paths (req 5)
-    for f in p2files:
-        if f.rel in matches or f.rel in deleted:
-            continue
-        if args.simulate:
-            dst, action = quarantine_dst(args.path3, f, hasher, rep)
-            if action == 'delete-dup':
-                plan.deletes.append((f.rel, 'path3:' + dst, f.size,
-                                     ' [identical file already in path3]'))
-                continue
-        else:
-            dst = f.rel                       # resolved again at execution time
-        plan.quarantines.append(QuarOp(f.rel, dst))
-        ensure_ancestors(dst, set(), plan.mkdirs3)
-
-    # --- deletions of duplicates recorded by dedup()
-    for rel, (kept, size, note) in sorted(deleted.items()):
-        rec = next(r for r in p2files if r.rel == rel)
-        plan.deletes.append((rel, kept, rec.size, note))
-
-    # --- symlinks (requirements 7, 8)
-    exempt_dirs = set()
-    p1files_by_rel = set()                    # filled by caller? -> see below
-    return plan, p1links_by_rel, p2links_by_rel, matched_targets, exempt_dirs
-
-
 def link_pass(plan, p1links, p2links, p2dirs, p1files_by_rel, matched_targets,
               args, rep):
     """Decide which relative symlinks of path1 are recreated in path2 and
@@ -684,8 +636,9 @@ def print_summary(args, p1files, p2files, matches, fb_files, plan, rep, freed):
     mr = sum(1 for op in plan.moves if op.label == 'moved and renamed')
     fb = len(set(matches) & fb_files)
     print('--- summary ' + '-' * 62)
+    missing = len(rep.cats.get('missing-path1', []))
     print('  path1 files            : %d  (matched %d, missing %d)'
-          % (len(p1files), len(matches), len(p1files) - len(matches)))
+          % (len(p1files), len(matches), missing))
     print('  path2 files            : %d' % len(p2files))
     print('    matched              : %d  (by name+size: %d, by size+hash: %d)'
           % (len(matches), len(matches) - fb, fb))
@@ -879,6 +832,8 @@ def validate(args):
         die('path3 must be outside path1 (path1 is read-only)')
     if under(r2, r3) or under(r3, r2):
         die('path3 must be outside path2')
+    if os.path.exists(r3) and not os.path.isdir(r3):
+        die('path3 (%s) exists and is not a directory' % args.path3)
     if os.path.exists(r3):
         probe = r3
     else:
@@ -1011,12 +966,27 @@ def main(argv=None):
     hasher = Hasher(args.hash_alg, args.threads,
                     {'p1': args.path1, 'p2': args.path2}, rep)
 
-    detect_path1_duplicates(p1files, hasher, rep)          # req 4 (warnings)
+    p1_dup_groups, _dup_member = detect_path1_duplicates(p1files, hasher, rep)   # was: return value discarded
     groups = build_p2_groups(p2files, hasher, rep)
     desire, fb_files = do_matching(p2files, p1files, args.match_mode,
                                    hasher, rep)            # req 1
     deleted = dedup(groups, desire, rep)                   # req 3 + hardlinks
-    matches = resolve_contention(desire, rep)
+    matches = resolve_contention(desire, rep)              # req 6 lives below
+
+    # requirement 6: path1 files with no counterpart -> "missing" warnings
+    matched_targets = set(matches.values())
+    suppressed = set()
+    for _size, _h, grp in p1_dup_groups:
+        # if one copy of a path1 duplicate group got filled, don't also report
+        # its identical siblings as "missing" — the path1-duplicate warning
+        # already covers them
+        if any(r.rel in matched_targets for r in grp):
+            suppressed.update(r.rel for r in grp if r.rel not in matched_targets)
+    for f in p1files:
+        if f.rel not in matched_targets and f.rel not in suppressed:
+            rep.warn('missing-path1',
+                     '%s (%s) — no counterpart in path2; not copied (path1 is read-only)'
+                     % (f.rel, human_size(f.size)))
 
     plan = Plan()
     # moves (req 9/10), labels, quarantine list (req 5)
@@ -1046,10 +1016,11 @@ def main(argv=None):
             dst = f.rel
         plan.quarantines.append(QuarOp(f.rel, dst))
         ensure_ancestors(dst, set(), plan.mkdirs3)
-    for rel, (kept, size, note) in sorted(deleted.items()):
-        rec = next(r for r in p2files if r.rel == rel)
-        plan.deletes.append((rel, kept, rec.size, note))
 
+    p2rec = {f.rel: f for f in p2files}                    # build once
+    for rel, (kept, size, note) in sorted(deleted.items()):
+        rec = p2rec[rel]
+        plan.deletes.append((rel, kept, rec.size, note))
     # symlinks (req 7/8) + empty-dir pruning
     p1files_by_rel = set(f.rel for f in p1files)
     matched_targets = set(matches.values())
