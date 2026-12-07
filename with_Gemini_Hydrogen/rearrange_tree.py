@@ -8,9 +8,9 @@ from __future__ import annotations
 
 REQUIREMENTS_DETAILS = """\
 Rearrange Tree Specification & Rules:
-1) Two-tier matching from --path2 against --path1:
-   1.1) Fast match: unique name + size in --path1.
-   1.2) Fallback match: size + SHA-256 hash when 1.1 does not uniquely match.
+1) Two-tier matching from --path2 against --path1 (one-tier if --strict-hash is passed):
+   1.1) Fast match: unique name + size in --path1 (skipped when --strict-hash is enabled).
+   1.2) Fallback / strict match: size + SHA-256 hash when 1.1 does not uniquely match (or when --strict-hash is enabled).
 2) Modes: actual execution (default) and --simulate (dry-run printing all planned actions and summary).
 3) Duplicates by size+hash in --path2 are removed (retaining the copy closest to --path1's path/name).
 4) Duplicates by size+hash in --path1 are reported as warnings at the end.
@@ -75,6 +75,10 @@ class SymlinkEntry:
     rel_path: str
     target: str
     is_abs: bool
+
+    @property
+    def abs_path(self) -> Path:
+        return self.root / self.rel_path
 
 
 @dataclass(slots=True)
@@ -143,7 +147,7 @@ def validate_paths(path1: Path, path2: Path, path3: Path) -> None:
                 sys.exit(f"Error: {name_a} ({a}) and {name_b} ({b}) must not overlap or be nested.")
 
 
-def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool) -> dict:
+def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool, strict_hash: bool = False) -> dict:
     staging_prefix = f".rearrange_tmp_{uuid.uuid4().hex[:8]}"
 
     # Phase 1: Scan trees
@@ -270,10 +274,12 @@ def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool) -> d
     for f2 in surviving_p2:
         matched_f1: Optional[FileEntry] = None
 
-        # 1.1) Fast match: name + size (only if unique in path1)
-        candidates_ns = p1_by_name_size.get((f2.name, f2.size), [])
-        if len(candidates_ns) == 1:
-            matched_f1 = candidates_ns[0]
+        # 1.1) Fast match: name + size (skipped when --strict-hash is enabled)
+        if not strict_hash:
+            candidates_ns = p1_by_name_size.get((f2.name, f2.size), [])
+            if len(candidates_ns) == 1:
+                matched_f1 = candidates_ns[0]
+
 
         # 1.2) Slower fallback: size + hash
         if matched_f1 is None:
@@ -445,6 +451,7 @@ def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool) -> d
 
     return {
         "simulate": simulate,
+        "strict_hash": strict_hash,
         "paths": {"path1": str(path1), "path2": str(path2), "path3": str(path3)},
         "actions": [
             {k: v for k, v in {"kind": a.kind, "src": a.src, "dst": a.dst, "detail": a.detail}.items() if v is not None}
@@ -457,6 +464,9 @@ def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool) -> d
 
 def print_human_report(report: dict) -> None:
     mode_banner = "[SIMULATE MODE - NO CHANGES WRITTEN]" if report["simulate"] else "[EXECUTION COMPLETE]"
+    if report.get("strict_hash"):
+        mode_banner += " [STRICT-HASH]"
+
     print(f"=== {mode_banner} ===")
 
     if not report["actions"]:
@@ -515,6 +525,7 @@ def main() -> None:
     parser.add_argument("--path1", type=Path, help="Reference directory (read-only)")
     parser.add_argument("--path2", type=Path, help="Target directory to rearrange")
     parser.add_argument("--path3", type=Path, help="Destination directory for unmatched files/symlinks")
+    parser.add_argument("--strict-hash", action="store_true", help="Bypass name+size fast matching and match all files by size+SHA256")
     parser.add_argument("--simulate", action="store_true", help="Dry-run mode: print planned actions without modifying disk")
     parser.add_argument("--json", action="store_true", dest="json_output", help="Output full report as JSON")
     parser.add_argument("--details", action="store_true", help="Print detailed specification of rules and exit")
@@ -528,7 +539,8 @@ def main() -> None:
         parser.error("the following arguments are required: --path1, --path2, --path3")
 
     validate_paths(args.path1, args.path2, args.path3)
-    report = plan_and_execute(args.path1, args.path2, args.path3, simulate=args.simulate)
+    report = plan_and_execute(args.path1, args.path2, args.path3, simulate=args.simulate, strict_hash=args.strict_hash)
+
 
     if args.json_output:
         print(json.dumps(report, indent=2))
