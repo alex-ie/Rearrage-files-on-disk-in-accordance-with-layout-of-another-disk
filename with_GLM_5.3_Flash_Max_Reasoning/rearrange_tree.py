@@ -337,7 +337,7 @@ def do_matching(p2files, p1files, mode, hasher, rep):
                          '%s: %d name+size candidates in path1, chose %s'
                          % (f.rel, len(cands), cands[0].rel))
             same = [c for c in cands if c.dir == f.dir]
-            desire[f.rel] = min(same or cands, key=lambda c: c.rel)
+            desire[f.rel] = min(same or cands, key=lambda c: c.rel).rel   # <-- .rel added
     return desire, fb_files
 
 
@@ -407,10 +407,11 @@ class MoveOp:
 
 
 class QuarOp:
-    __slots__ = ('src', 'dst3')
+    __slots__ = ('src', 'cur_src', 'dst3')
 
     def __init__(self, src, dst3):
         self.src = src
+        self.cur_src = src          # execution may stage/rename the path; src stays original
         self.dst3 = dst3
 
 
