@@ -654,8 +654,6 @@ def compute_prune(plan, p2files, p2links, p2dirs, exempt):
         occ[parent_of(f.rel)] += 1
     for L in p2links:
         occ[parent_of(L.rel)] += 1
-    for d in p2dirs:
-        occ[parent_of(d)] += 1
     for rel, _k, _s, _n in plan.deletes:
         occ[parent_of(rel)] -= 1
     for rel, _t in plan.link_deletes:
@@ -668,8 +666,6 @@ def compute_prune(plan, p2files, p2links, p2dirs, exempt):
     for rel, kind, _n, _o in plan.link_ops:
         if kind == 'create':
             occ[parent_of(rel)] += 1
-    for d in plan.mkdirs2:
-        occ[parent_of(d)] += 1
 
     alldirs = p2dirs | set(plan.mkdirs2)
     children = defaultdict(list)
