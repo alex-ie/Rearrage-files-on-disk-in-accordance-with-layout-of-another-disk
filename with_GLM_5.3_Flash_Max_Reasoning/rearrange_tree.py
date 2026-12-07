@@ -626,11 +626,24 @@ def link_pass(plan, p1links, p2links, p2dirs, p1files_by_rel, matched_targets,
         else:
             rep.warn('link-missing', 'path1 %s: %s' % (L.rel, st[2]))
 
+    # path2 symlinks: keep/replaced where path1 has a counterpart (handled
+    # above); relative strays deleted; absolute strays kept and warned (req 8)
+    # unless their path is required by the path1 layout.
+    needed = set(op.dst2 for op in plan.moves) | set(plan.mkdirs2)
     for L2 in p2links:
         if L2.target.startswith('/'):
             rep.warn('absolute-link', 'path2 %s -> %s' % (L2.rel, L2.target))
-        if L2.rel not in p1links_by_rel:
+            if L2.rel in needed:
+                rep.warn('absolute-link',
+                         'path2 %s -> %s [DELETED: its path is required by the '
+                         'path1 layout (matched-file destination or needed '
+                         'directory)]' % (L2.rel, L2.target))
+                plan.link_deletes.append((L2.rel, L2.target))
+            # otherwise: kept in place, warning only
+        elif L2.rel not in p1links_by_rel:
             plan.link_deletes.append((L2.rel, L2.target))
+        # else: relative link with a path1 counterpart -> kept/replaced above
+
     return exempt
 
 
@@ -685,7 +698,7 @@ def print_plan(plan):
     for rel, kept, _s, note in plan.deletes:
         print('  [delete]       %s (duplicate of %s)%s' % (rel, kept, note))
     for rel, t in plan.link_deletes:
-        print('  [delete-link]  %s -> %s (no symlink at this path in path1)' % (rel, t))
+        print('  [delete-link]  %s -> %s (not part of the path1 symlink layout)' % (rel, t))
     for op in plan.moves:
         print('  [%s] %s -> %s' % (op.label.replace(' ', '-'), op.src, op.dst2))
     for rel, t in plan.in_place:
@@ -774,7 +787,7 @@ def execute_plan(plan, args, p2files, p2links, hasher, rep, counts):
     for rel, t in plan.link_deletes:
         try:
             os.unlink(P2(rel))
-            act('delete-link', '%s -> %s (no symlink at this path in path1)' % (rel, t))
+            act('delete-link', '%s -> %s (not part of the path1 symlink layout)' % (rel, t))
         except OSError as e:
             rep.warn('exec-error', 'delete link %s: %s' % (rel, e))
 
@@ -987,7 +1000,11 @@ SPECIFICATION
     * symlink chains are recreated when the whole chain resolves.
     * absolute symlinks in PATH1 and PATH2 are reported as warnings and are
       never recreated.  Relative links escaping PATH1 are also reported.
-    * symlinks in PATH2 that have no counterpart in PATH1 are deleted.
+    * relative symlinks in PATH2 that have no counterpart in PATH1 are
+      deleted; absolute symlinks in PATH2 are KEPT in place and reported as
+      warnings (req 8) — unless their path is required by PATH1's layout
+      (matched-file destination or a directory that must exist), in which
+      case they are removed and the warning states why.
 
   Hard links
     * hardlink groups inside PATH2 count as duplicates: one copy is kept,
@@ -1035,7 +1052,7 @@ def parse_args(argv):
                         '(duplicates only via hardlinks; same-size collisions are '
                         'reported as potential and NOT deleted; non-unique name+size '
                         'goes to path3); full/slow = two-tier with size+hash '
-                        '(default: full)')
+                        '(default: %(default)s)')
     p.add_argument('--strict-hash', action='store_true',
                    help='size+content-hash matching only; the name+size tier is '
                         'skipped entirely (incompatible with --match-mode fast)')
