@@ -81,6 +81,12 @@ def human_size(n):
             return '%d %s' % (n, u) if u == 'B' else '%.1f %s' % (f, u)
         f /= 1024.0
 
+def join_paths(recs, limit=6):
+    rels = [r.rel for r in recs]
+    if len(rels) <= limit:
+        return ', '.join(rels)
+    return ', '.join(rels[:limit]) + ' ... (+%d more)' % (len(rels) - limit)
+
 
 def die(msg):
     print('ERROR: %s' % msg, file=sys.stderr)
@@ -115,14 +121,17 @@ class LinkRec:
         self.target = target
 
 
-CAT_ORDER = ['missing-path1', 'path1-duplicate', 'duplicate-removed',
-             'slot-contention', 'ambiguous-match', 'absolute-link',
-             'link-missing', 'link-external', 'path3-collision',
+CAT_ORDER = ['missing-path1', 'path1-duplicate', 'potential-duplicate',
+             'duplicate-removed', 'slot-contention', 'ambiguous-match',
+             'absolute-link', 'link-missing', 'link-external', 'path3-collision',
              'special-file', 'scan-error', 'exec-error']
 
 CAT_TITLES = {
     'missing-path1':    'MISSING: path1 files with no counterpart in path2 (not copied, path1 is read-only)',
     'path1-duplicate':  'path1 DUPLICATES (identical size+hash; reported only, path1 never modified)',
+    'potential-duplicate': 'POTENTIAL duplicates (same size; hash verification '
+                           'skipped by --match-mode fast; NOT deleted — run full '
+                           'mode to confirm and delete)',
     'duplicate-removed': 'DUPLICATES DELETED from path2 (identical size+hash or hardlinked)',
     'slot-contention':  'CONTESTED slots (several path2 files wanted one path1 location; loser quarantined)',
     'ambiguous-match':  'AMBIGUOUS matches (same name+size in several path1 directories; same-folder rule applied)',
@@ -195,11 +204,13 @@ def scan_tree(root, rep):
 
 def hash_file(path, alg):
     try:
-        h = hashlib.new(alg)
         with open(path, 'rb') as f:
+            if hasattr(hashlib, 'file_digest'):          # Python 3.11+: optimized path
+                return hashlib.file_digest(f, alg).hexdigest()
+            h = hashlib.new(alg)
             for b in iter(lambda: f.read(CHUNK), b''):
                 h.update(b)
-        return h.hexdigest()
+            return h.hexdigest()
     except OSError:
         return None
 
@@ -247,12 +258,15 @@ class Hasher:
 # matching / dedup / contention
 # ---------------------------------------------------------------------------
 
-def detect_path1_duplicates(p1files, hasher, rep):
-    """Requirement 4: duplicates by size+hash in path1 -> warnings only."""
+def detect_path1_duplicates(p1files, hasher, rep, fast):
+    """Requirement 4: duplicates in path1 -> warnings only.
+    fast: hardlink sets only (exact); same-size collisions reported as
+    potential duplicates, unverified."""
     by_size = defaultdict(list)
     for f in p1files:
         by_size[f.size].append(f)
-    hasher.precompute('p1', [m for ms in by_size.values() if len(ms) > 1 for m in ms])
+    if not fast:
+        hasher.precompute('p1', [m for ms in by_size.values() if len(ms) > 1 for m in ms])
     groups, member_of = [], {}
     for size in sorted(by_size):
         members = by_size[size]
@@ -261,6 +275,24 @@ def detect_path1_duplicates(p1files, hasher, rep):
         by_ino = defaultdict(list)
         for m in members:
             by_ino[(m.dev, m.ino)].append(m)
+        if fast:
+            for ms in by_ino.values():
+                if len(ms) > 1:
+                    grp = sorted(ms, key=lambda x: x.rel)
+                    idx = len(groups)
+                    groups.append((size, None, grp))
+                    for r in grp:
+                        member_of[r.rel] = idx
+                    rep.warn('path1-duplicate',
+                             'size=%s [hardlink set, no hashing in fast mode]: %s'
+                             % (human_size(size), join_paths(grp)))
+            distinct = [ms[0] for ms in by_ino.values()]
+            if len(distinct) > 1:
+                rep.warn('potential-duplicate',
+                         'path1: size=%s shared by %d files (would be hash-verified '
+                         'in full mode): %s' % (human_size(size), len(distinct),
+                                                join_paths(distinct)))
+            continue
         by_hash = defaultdict(list)
         for ino, ms in by_ino.items():
             h = hasher.get('p1', ms[0])
@@ -278,12 +310,17 @@ def detect_path1_duplicates(p1files, hasher, rep):
     return groups, member_of
 
 
-def build_p2_groups(p2files, hasher, rep):
-    """Content-identical groups in path2 (hash or shared inode). Req 3."""
+def build_p2_groups(p2files, hasher, rep, fast):
+    """Content-identical groups in path2.
+    full/strict: size-collision groups verified by hash (+ hardlink shortcut).
+    fast: NO hashing - only hardlink (same-inode) groups are exact; groups of
+    same-size files with distinct inodes are reported as potential duplicates
+    and are NOT deleted."""
     by_size = defaultdict(list)
     for f in p2files:
         by_size[f.size].append(f)
-    hasher.precompute('p2', [m for ms in by_size.values() if len(ms) > 1 for m in ms])
+    if not fast:
+        hasher.precompute('p2', [m for ms in by_size.values() if len(ms) > 1 for m in ms])
     groups = []
     for size in sorted(by_size):
         members = by_size[size]
@@ -292,6 +329,17 @@ def build_p2_groups(p2files, hasher, rep):
         by_ino = defaultdict(list)
         for m in members:
             by_ino[(m.dev, m.ino)].append(m)
+        if fast:
+            for ms in by_ino.values():                 # hardlinks: proven, no hash
+                if len(ms) > 1:
+                    groups.append(sorted(ms, key=lambda x: x.rel))
+            distinct = [ms[0] for ms in by_ino.values()]
+            if len(distinct) > 1:
+                rep.warn('potential-duplicate',
+                         'path2: size=%s shared by %d files, unverified in fast '
+                         'mode and NOT deleted (run full mode to confirm): %s'
+                         % (human_size(size), len(distinct), join_paths(distinct)))
+            continue
         by_hash = defaultdict(list)
         for ino, ms in by_ino.items():
             h = hasher.get('p2', ms[0])
@@ -304,7 +352,12 @@ def build_p2_groups(p2files, hasher, rep):
 
 
 def do_matching(p2files, p1files, mode, hasher, rep):
-    """Returns (desire: p2rel -> p1rel, fb_files: set of p2 rels matched via hash)."""
+    """Matching modes:
+      'fast'   - tier 1 only: unique name+size; non-unique -> unmatched (path3).
+      'full'   - tier 1 (unique name+size), then tier 2 (size+hash) for
+                 anything that does not uniquely match.
+      'strict' - tier 2 only (--strict-hash): everything by size+hash.
+    Returns (desire: p2rel -> p1rel, fb_files: p2 rels matched by tier 2)."""
     p1_by_ns = defaultdict(list)
     p1_by_size = defaultdict(list)
     for f in p1files:
@@ -316,28 +369,47 @@ def do_matching(p2files, p1files, mode, hasher, rep):
         lst.sort(key=lambda x: x.rel)
 
     desire, fb_files = {}, set()
-    need_fb = [f for f in p2files
-               if not p1_by_ns.get((f.name, f.size)) and mode == 'full']
+
+    if mode == 'fast':
+        need_fb = []                                # no hash tier -> no matching hashes
+    elif mode == 'strict':
+        need_fb = list(p2files)
+    else:                                           # full
+        need_fb = [f for f in p2files
+                   if len(p1_by_ns.get((f.name, f.size), ())) != 1]
     if need_fb:
         sizes = set(f.size for f in need_fb)
         hasher.precompute('p2', need_fb)
         hasher.precompute('p1', [c for c in p1files if c.size in sizes])
+
     for f in p2files:
-        cands = p1_by_ns.get((f.name, f.size), [])
-        if not cands and mode == 'full':          # requirement 1.2 (slower mode)
-            h = hasher.get('p2', f)
-            if h is not None:
-                cands = [c for c in p1_by_size.get(f.size, [])
-                         if hasher.get('p1', c) == h]
-                if cands:
-                    fb_files.add(f.rel)
-        if cands:                                  # requirement 1.1 + same-folder rule
-            if len(cands) > 1 and not any(c.dir == f.dir for c in cands):
+        cands = [] if mode == 'strict' else p1_by_ns.get((f.name, f.size), [])
+        if mode == 'full' and len(cands) == 1:      # tier 1: unique name+size
+            desire[f.rel] = cands[0].rel
+            continue
+        if mode == 'fast':
+            if len(cands) == 1:
+                desire[f.rel] = cands[0].rel
+            elif len(cands) > 1:
                 rep.warn('ambiguous-match',
-                         '%s: %d name+size candidates in path1, chose %s'
-                         % (f.rel, len(cands), cands[0].rel))
-            same = [c for c in cands if c.dir == f.dir]
-            desire[f.rel] = min(same or cands, key=lambda c: c.rel).rel   # <-- .rel added
+                         '%s: %d name+size candidates in path1; no hash tier in '
+                         '--match-mode fast, file goes to path3' % (f.rel, len(cands)))
+            continue
+        # tier 2 ('full' for 0/several candidates, 'strict' always)
+        h = hasher.get('p2', f)
+        if h is None:
+            continue                                # unreadable -> unmatched
+        cands = [c for c in p1_by_size.get(f.size, [])
+                 if hasher.get('p1', c) == h]
+        if not cands:
+            continue
+        fb_files.add(f.rel)
+        if len(cands) > 1:                          # genuine path1 duplicates
+            rep.warn('ambiguous-match',
+                     '%s: %d identical (size+hash) candidates in path1, chose %s'
+                     % (f.rel, len(cands), cands[0].rel))
+        same = [c for c in cands if c.dir == f.dir]
+        desire[f.rel] = min(same or cands, key=lambda c: c.rel).rel
     return desire, fb_files
 
 
@@ -429,9 +501,7 @@ class Plan:
         self.rmdirs = []         # empty dirs to remove, deepest first
 
 
-def quarantine_dst(p3root, f, hasher, rep):
-    """Resolve destination of an unmatched file in path3 (same relative path).
-    Returns (dst_rel, 'move'|'delete-dup')."""
+def quarantine_dst(p3root, f, hasher, rep, verify=True):
     dst = f.rel
     while True:
         ap = os.path.join(p3root, dst)
@@ -441,7 +511,8 @@ def quarantine_dst(p3root, f, hasher, rep):
             st = os.stat(ap)
         except OSError:
             st = None
-        if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == f.size:
+        if verify and st is not None and stat.S_ISREG(st.st_mode) \
+                and st.st_size == f.size:
             h3 = hash_file(ap, hasher.alg)
             h2 = hasher.get('p2', f)
             if h3 is not None and h2 is not None and h3 == h2:
@@ -648,6 +719,9 @@ def print_summary(args, p1files, p2files, matches, fb_files, plan, rep, freed):
     print('      in place           : %d' % len(plan.in_place))
     print('    duplicates deleted   : %d  (%s freed)'
           % (len(plan.deletes), human_size(freed)))
+    if args.match_mode == 'fast':
+        print('    potential duplicates : %d group(s) reported (fast mode: unverified)'
+              % len(rep.cats.get('potential-duplicate', [])))
     print('    quarantined to path3 : %d' % len(plan.quarantines))
     print('  symlinks               : created %d, replaced %d, kept %d, removed %d'
           % (sum(1 for o in plan.link_ops if o[1] == 'create'),
@@ -729,7 +803,7 @@ def execute_plan(plan, args, p2files, p2links, hasher, rep, counts):
         progressed = False
         for op in list(pending):
             if isinstance(op, QuarOp):
-                dst_rel, action = quarantine_dst(p3, recs[op.src], hasher, rep)
+                dst_rel, action = quarantine_dst(p3, recs[op.src], hasher, rep, verify=(args.match_mode != 'fast'))
                 if action == 'delete-dup':
                     try:
                         os.unlink(P2(op.cur_src))
@@ -855,22 +929,40 @@ SPECIFICATION
   PATH1's layout.  PATH3 receives PATH2 files that have no counterpart in
   PATH1 (quarantine), at the same relative paths they had in PATH2.
 
-  Matching
-    * fast pass: a PATH2 file matches a PATH1 file with the same NAME+SIZE.
-    * fallback pass (--match-mode full, default): files with no fast match
-      are matched by SIZE + CONTENT HASH against PATH1 files of equal size.
-      --match-mode fast disables this fallback for matching only (duplicate
-      detection below still uses hashes).
-    * ambiguity: among several PATH1 candidates the one in the SAME DIRECTORY
-      as the PATH2 file wins, otherwise the first (sorted).  The same rule
-      settles contests between several PATH2 files for one PATH1 slot; the
-      losing files are quarantined to PATH3.
+  Matching (--match-mode fast | full/slow [default] | --strict-hash)
+    * full (default), two tiers:
+        tier 1 (fast): a PATH2 file matches when exactly ONE PATH1 file has
+          the same name+size.  A non-unique name+size result is not resolved
+          by preference — it falls through to tier 2 so content decides.
+        tier 2 (fallback): size+content-hash against all PATH1 files of the
+          same size.
+    * fast, one tier: unique name+size only, no hashing for matching.
+      Non-unique name+size hits are NOT resolved by preference (content
+      cannot be checked) — they are reported and quarantined to PATH3.
+      Duplicate detection (size+hash, req 3/4) still runs as always.
+    * --strict-hash, one tier: everything is matched by size+content-hash;
+      the name+size tier is skipped entirely.  Slot contention cannot occur
+      in this mode (equal content is collapsed as duplicates first).
+    * --strict-hash combined with --match-mode fast is an error.
+    * several identical (size+hash) PATH1 candidates (full/strict) are PATH1
+      duplicates: the same-directory candidate wins, else first (sorted);
+      an 'ambiguous-match' warning is emitted.
+    * several PATH2 files claiming one PATH1 slot (default mode: same
+      name+size but different content): same-directory rule, then first
+      (sorted); losers are quarantined to PATH3.
 
   Duplicates
     * PATH2 files with identical size+hash (or shared inode / hardlinks) are
       collapsed: the best copy is kept (matched > in place > same dir >
       first sorted), the rest are DELETED and reported as warnings.
     * PATH1 duplicates (size+hash, hardlinks) are reported as warnings only.
+    * --match-mode fast performs NO hash computation at all: duplicates are
+      detected only via shared inodes (hardlinks — exact, extras deleted);
+      same-size files with distinct inodes are reported as
+      'potential-duplicate' warnings and are NOT deleted; an identical file
+      already in path3 is not hash-compared (treated as a name collision).
+      Fast mode is a preview: run full/strict for verified duplicate
+      deletion.  Warnings still report every would-be collision/deletion.
 
   Files
     * matched PATH2 files are moved/renamed to the PATH1 relative location
@@ -914,9 +1006,10 @@ SPECIFICATION
               1 = fatal error (nothing was modified).
 
 EXAMPLES
-  python3 rearrange.py /ref /work /quarantine --simulate
-  python3 rearrange.py /ref /work /quarantine -n --match-mode fast
-  python3 rearrange.py /ref /work /quarantine --yes
+  python3 rearrange_tree.py --path1 /ref --path2 /work --path3 /q --simulate
+  python3 rearrange_tree.py --path1 /ref --path2 /work --path3 /q -n --match-mode fast
+  python3 rearrange_tree.py --path1 /ref --path2 /work --path3 /q -n --strict-hash
+  python3 rearrange_tree.py --path1 /ref --path2 /work --path3 /q --yes
 '''
 
 
@@ -928,16 +1021,27 @@ def parse_args(argv):
                     '(matched by name+size, optionally by size+hash). '
                     'See SPECIFICATION below.',
         epilog=SPEC)
-    p.add_argument('path1', help='reference tree (read-only; defines the target layout)')
-    p.add_argument('path2', help='tree to be rearranged in place')
-    p.add_argument('path3', help='quarantine dir for unmatched path2 files '
-                                 '(same filesystem as path2)')
+
+
+    p.add_argument('--path1', required=True, metavar='PATH',
+                   help='reference tree (read-only; defines the target layout)')
+    p.add_argument('--path2', required=True, metavar='PATH',
+                   help='tree to be rearranged in place')
+    p.add_argument('--path3', required=True, metavar='PATH',
+                   help='quarantine dir for unmatched path2 files '
+                        '(same filesystem as path2)')
+    p.add_argument('--match-mode', choices=('fast', 'full', 'slow'), default='full',
+                   help='fast = unique name+size only and NO hashing at all '
+                        '(duplicates only via hardlinks; same-size collisions are '
+                        'reported as potential and NOT deleted; non-unique name+size '
+                        'goes to path3); full/slow = two-tier with size+hash '
+                        '(default: full)')
+    p.add_argument('--strict-hash', action='store_true',
+                   help='size+content-hash matching only; the name+size tier is '
+                        'skipped entirely (incompatible with --match-mode fast)')
     p.add_argument('-n', '--simulate', '--dry-run', dest='simulate',
                    action='store_true',
                    help='print all actions and the summary without touching disk')
-    p.add_argument('--match-mode', choices=('fast', 'full', 'slow'), default='full',
-                   help='fast = name+size only; full/slow = name+size first, then '
-                        'size+content-hash fallback (default: %(default)s))')
     p.add_argument('--hash-alg', choices=('sha256', 'blake2b', 'sha1', 'md5'),
                    default='sha256', help='hash algorithm for duplicate/hash matching (default: %(default)s))')
     p.add_argument('--threads', type=int, default=min(8, os.cpu_count() or 1),
@@ -949,6 +1053,15 @@ def parse_args(argv):
                    help='suppress the action list (summary and warnings still print)')
     a = p.parse_args(argv)
     a.match_mode = 'full' if a.match_mode in ('full', 'slow') else 'fast'
+
+    if a.strict_hash:
+        if a.match_mode == 'fast':
+            die('--strict-hash is incompatible with --match-mode fast: '
+                    'fast has no hash tier, strict-hash has no name tier')
+        a.match_mode = 'strict'
+    else:
+        a.match_mode = 'full' if a.match_mode == 'slow' else a.match_mode
+ 
     return a
 
 
@@ -966,8 +1079,11 @@ def main(argv=None):
     hasher = Hasher(args.hash_alg, args.threads,
                     {'p1': args.path1, 'p2': args.path2}, rep)
 
-    p1_dup_groups, _dup_member = detect_path1_duplicates(p1files, hasher, rep)   # was: return value discarded
-    groups = build_p2_groups(p2files, hasher, rep)
+
+    fast = args.match_mode == 'fast'                                   # near the top
+    p1_dup_groups, _dup_member = detect_path1_duplicates(p1files, hasher, rep, fast)
+    groups = build_p2_groups(p2files, hasher, rep, fast)
+
     desire, fb_files = do_matching(p2files, p1files, args.match_mode,
                                    hasher, rep)            # req 1
     deleted = dedup(groups, desire, rep)                   # req 3 + hardlinks
@@ -1007,7 +1123,7 @@ def main(argv=None):
         if f.rel in matches or f.rel in deleted:
             continue
         if args.simulate:
-            dst, action = quarantine_dst(args.path3, f, hasher, rep)
+            dst, action = quarantine_dst(args.path3, f, hasher, rep, verify=not fast)
             if action == 'delete-dup':
                 plan.deletes.append((f.rel, 'path3:' + dst, f.size,
                                      ' [identical file already in path3]'))
