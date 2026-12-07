@@ -435,12 +435,10 @@ def plan_and_execute(path1: Path, path2: Path, path3: Path, simulate: bool) -> d
 
 def print_human_report(report: dict) -> None:
     mode_banner = "[SIMULATE MODE - NO CHANGES WRITTEN]" if report["simulate"] else "[EXECUTION COMPLETE]"
-    print(f"=== {mode_banner} ===
-")
+    print(f"=== {mode_banner} ===")
 
     if not report["actions"]:
-        print("No filesystem actions required.
-")
+        print("No filesystem actions required.")
     else:
         for act in report["actions"]:
             kind = f"[{act['kind']}]"
@@ -466,8 +464,7 @@ def print_human_report(report: dict) -> None:
 
     w = report["warnings"]
     has_warnings = any(bool(v) for v in w.values())
-    print("
-=== WARNINGS ===")
+    print("=== WARNINGS ===")
     if not has_warnings:
         print("None.")
         return
