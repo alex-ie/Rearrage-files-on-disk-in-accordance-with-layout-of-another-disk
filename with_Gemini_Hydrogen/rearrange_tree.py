@@ -6,6 +6,28 @@ and filenames of --path1, deduplicating --path2 and moving unmatched items to --
 
 from __future__ import annotations
 
+REQUIREMENTS_DETAILS = """\
+Rearrange Tree Specification & Rules:
+1) Two-tier matching from --path2 against --path1:
+   1.1) Fast match: unique name + size in --path1.
+   1.2) Fallback match: size + SHA-256 hash when 1.1 does not uniquely match.
+2) Modes: actual execution (default) and --simulate (dry-run printing all planned actions and summary).
+3) Duplicates by size+hash in --path2 are removed (retaining the copy closest to --path1's path/name).
+4) Duplicates by size+hash in --path1 are reported as warnings at the end.
+   4.1) When --path1 contains duplicates by size+hash, --path2 keeps at most one copy (per Rule 3)
+        and places it at the --path1 duplicate location chosen by priority:
+        1. An exact relative path already occupied by a file in --path2 (if one and only one matched),
+        2. A --path1 file matching by name+size (if unique among unmatched --path1 files),
+        3. Otherwise, the first --path1 size+hash match in filesystem scan order.
+5) Unmatched files and unmatched relative symlinks in --path2 are moved to --path3 at their --path2 relative paths.
+6) Unmatched files from --path1 are reported as "missing" warnings at the end.
+7) Relative symlinks in --path1 pointing to matched/found files (or valid recreated symlinks) are recreated in --path2;
+   relative symlinks in --path1 pointing to missing/unmatched targets are reported as "missing" warnings.
+8) Absolute symlinks in both --path1 and --path2 are left untouched and reported as warnings at the end.
+9) Matched files in --path2 are moved and/or renamed to match their exact relative location and name in --path1.
+10) Changes in --path2 are classified and reported as MOVED_ONLY, RENAMED_ONLY, or MOVED_AND_RENAMED.
+"""
+
 import argparse
 import hashlib
 import json
@@ -487,17 +509,25 @@ def print_human_report(report: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Rearrange --path2 to match --path1 structure and move unmatched items to --path3."
+        description="Rearrange --path2 to match --path1 structure and move unmatched items to --path3.\nRun %(prog)s --details to see detailed specifications.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--path1", required=True, type=Path, help="Reference directory (read-only)")
-    parser.add_argument("--path2", required=True, type=Path, help="Target directory to rearrange")
-    parser.add_argument("--path3", required=True, type=Path, help="Destination directory for unmatched files/symlinks")
+    parser.add_argument("--path1", type=Path, help="Reference directory (read-only)")
+    parser.add_argument("--path2", type=Path, help="Target directory to rearrange")
+    parser.add_argument("--path3", type=Path, help="Destination directory for unmatched files/symlinks")
     parser.add_argument("--simulate", action="store_true", help="Dry-run mode: print planned actions without modifying disk")
     parser.add_argument("--json", action="store_true", dest="json_output", help="Output full report as JSON")
+    parser.add_argument("--details", action="store_true", help="Print detailed specification of rules and exit")
 
     args = parser.parse_args()
-    validate_paths(args.path1, args.path2, args.path3)
+    if args.details:
+        print(REQUIREMENTS_DETAILS)
+        return
 
+    if not args.path1 or not args.path2 or not args.path3:
+        parser.error("the following arguments are required: --path1, --path2, --path3")
+
+    validate_paths(args.path1, args.path2, args.path3)
     report = plan_and_execute(args.path1, args.path2, args.path3, simulate=args.simulate)
 
     if args.json_output:
